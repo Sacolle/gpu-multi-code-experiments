@@ -1,0 +1,277 @@
+* Projeto Experimental: star-fletcher com troca de halo
+
+** Hipótese
+
+No branch =halo= do star-fletcher cada bloco guarda só o seu meio (um tensor de 10 campos) e troca
+com os vizinhos de face e aresta (até 18) apenas as fatias de halo (largura 4 nos eixos divididos,
+0 nos não divididos). Uma única tarefa por bloco por passo (gather, stencil, pack).
+
+Perguntas:
+- Escalabilidade forte: com o mesmo tamanho de problema, quanto ganha ao adicionar GPUs
+  (cidia: 1–2, saude: 1–3)?
+- Qual decomposição (fatias, lápis ou cubos) é melhor, com 1 GPU e com várias?
+- Quanto o star-fletcher (halo) com 1 GPU perde/ganha em relação ao fletcher-base?
+
+** Versões
+
+| Versão        | Entrada do flake                                |
+|---------------+-------------------------------------------------|
+| star-fletcher | =github:Sacolle/star-fletcher?ref=halo=         |
+| fletcher-base | =github:Sacolle/fletcher-base?dir=original=     |
+
+Entrada do star-fletcher (14 argumentos):
+=TTI nx ny nz absorb dx dy dz dt tmax blocks_x blocks_y blocks_z dt_output=.
+O argumento único de segmentação virou três (=BX=, =BY=, =BZ=), e as variáveis =SPLIT_*= não existem mais.
+O StarPU precisa de =maxbuffers >= 44= (bloco interior de um cubo: 8 + 2·18); o =star-fletcher.nix= já
+faz isso, e o programa se recusa a rodar com menos.
+
+Entrada do fletcher-base: =TTI nx ny nz absorb dx dy dz dt tmax dt_output=.
+
+** Máquinas
+
+| Máquina | GPUs | Modelo      | Memória | CUDA | arch  | Volume | =Width= |
+|---------+------+-------------+---------+------+-------+--------+---------|
+| cidia   |    2 | RTX 2080 Ti | 11 GiB  | 12.2 | sm_75 |   528³ |     504 |
+| saude   |    3 | GTX 1080 Ti | 11 GiB  | 12.2 | sm_61 |   528³ |     504 |
+| tupi    |    1 | RTX 4090    | 24 GiB  | 13.0 | sm_89 |   672³ |     648 |
+| grace   |    1 | L40S        | 45 GiB  | 13.0 | sm_89 |   864³ |     840 |
+
+O CUDA 13 não suporta mais Pascal (saude) e o driver da cidia (545) vai só até o 12.3,
+então essas duas usam o CUDA 12.2 do =nixpkgs24= (como no =ideal-seg=).
+Falta confirmar que o branch =halo= compila com o CUDA 12.2.
+
+** Tamanho
+
+Cada máquina usa o maior volume que cabe numa GPU só (escalabilidade forte: o mesmo volume com 1, 2 e 3 GPUs).
+Os resultados são comparados entre versões e número de GPUs dentro da mesma máquina, não entre máquinas.
+
+Memória na GPU (estimativa, a partir do código):
+- star-fletcher: meio (10 campos) + p e q em 3 níveis (6 campos) = 16 floats = 64 B por ponto;
+  em 1×1×1 o scratch de cada worker (2 campos + halo) é do tamanho do volume, ~72 B por ponto.
+  Se alguns blocos ficam passos à frente de outros, mais níveis ficam na GPU, então tem que sobrar margem.
+- fletcher-base: ~60 B por ponto (576³ usou 10935 MiB na 1080 Ti da saude).
+- O kernel usa índice de 32 bits: um bloco tem no máximo ~429M pontos (10 · pontos ≤ 2³²).
+
+Disponível = (memória − 600 MiB do contexto CUDA) · 0.95:
+
+| Máquina     | Disponível | Volume | Dividido (64 B) | 1×1×1 (72 B)              |
+|-------------+------------+--------+-----------------+---------------------------|
+| cidia/saude | 9.9 GiB    |   528³ | 8.8 GiB         | 9.9 GiB, sem margem       |
+| tupi        | 22.2 GiB   |   672³ | 18.1 GiB        | 20.3 GiB                  |
+| grace       | 42.2 GiB   |   864³ | 38.4 GiB        | passa do limite do índice |
+
+Os volumes são divisíveis por 2, 3, 4, 6, 8, 12 e 24, então todas as máquinas usam as mesmas decomposições
+e os blocos dividem igualmente entre 2 e 3 GPUs. Os maiores seguintes não servem: 544 (cidia/saude) não
+divide por 3 e sobra só 0.3 GiB; 704 (tupi) e 896 (grace) não dividem por 3, e 896 não cabe.
+O 1×1×1 fica de fora: não cabe com margem na cidia/saude, passa do limite do índice na grace e com mais
+de uma GPU não tem como ganhar.
+
+O StarPU pode tirar dados da GPU para a RAM quando ela enche, então um volume grande demais pode rodar,
+mas com transferências a mais. Na primeira execução de cada máquina, conferir o uso de memória
+(=nvidia-smi=) e se tem evicção.
+
+** Fatores
+
+- Decomposição (=BX=, =BY=, =BZ=):
+  agrupadas pelo número de blocos, com todas as formas de cada número (BX ≤ BY ≤ BZ).
+  Assim dá para separar o efeito do número de blocos (número de tarefas, custo de ~150–200 µs por tarefa)
+  do efeito da forma (volume de halo e número de vizinhos):
+  | Blocos | Formas                                           |
+  |--------+--------------------------------------------------|
+  |      4 | 1×1×4, 1×2×2                                     |
+  |      8 | 1×1×8, 1×2×4, 2×2×2                              |
+  |     12 | 1×1×12, 1×2×6, 1×3×4, 2×2×3                      |
+  |     24 | 1×1×24, 1×2×12, 1×3×8, 1×4×6, 2×2×6, 2×3×4       |
+  |     64 | 1×8×8, 2×4×8, 4×4×4                              |
+  - x é o eixo contíguo na memória: dividir em z dá planos de halo contíguos, dividir em x dá fatias com stride.
+    Por isso BX ≤ BY ≤ BZ, e três permutações de 8 blocos medem o custo da orientação:
+    8×1×1 e 1×8×1 (contra 1×1×8) e 4×2×1 (contra 1×2×4).
+  - Todas usam só 2, 3, 4, 6, 8, 12 e 24, que dividem os três volumes.
+- Número de GPUs (=NGPU=): 1 até o número de GPUs da máquina (=STARPU_NCUDA=).
+  Build sem kernel de CPU (=NO_CPU_KERNEL=) e =STARPU_NCPU=1= (o dump é tarefa de CPU).
+  GPUs + CPUs ficou de fora: o objetivo é a escalabilidade com GPUs, e o CPU (~400× mais lento) só adiciona ruído.
+- Escalonador: dmda, dmdas
+- IO: o projeto principal é sem IO. O IO domina o tempo, então tem um projeto à parte
+  (=halo-io-<máquina>.csv=) com 1 GPU, 3 decomposições e IO ligado e desligado.
+- 3 replicações, ordem aleatória (=generate_experiment= do =libExp.R=)
+- Rastro: o mesmo projeto principal (=NGPU= × decomposição × escalonador, sem IO), sem replicações
+  (=trace-<máquina>.csv=), com o build de rastro (FxT) do star-fletcher. O rastro altera o tempo,
+  então essas execuções não entram nas medidas de desempenho, só servem para ver o comportamento.
+
+Fixos:
+- dt 0.001, tmax 0.3 (300 passos)
+- dt_output 0.03 (10 quadros quando tem IO; um quadro de 864³ tem 2.4 GiB)
+- threads CUDA 16 × 4 × 4 (padrão do branch, melhor forma testada)
+
+Com 20 passos a GPU é muito subestimada (1862 vs 3160 Msamples/s para 2×2×2 em 320³ na RTX 4070, com 600 passos);
+300 passos com os volumes maiores devem bastar, mas vale conferir numa máquina contra 600.
+
+O fletcher-base usa exatamente o mesmo tamanho de cada máquina (o volume é construído igual), dt, tmax e dt_output.
+É uma GPU e sem blocos, então só =WithIO= × replicações. A comparação é contra o star-fletcher
+com 1 GPU na melhor decomposição. O tempo do fletcher-base (=Execution time=) pode cobrir
+mais coisas que o =Computation Elapsed time= do star-fletcher, então a comparação segura é Msamples/s.
+Falta confirmar que o fletcher-base roda em 864³ (memória e índices).
+
+** Execução
+
+Modelos de desempenho:
+- Cada máquina tem o seu =STARPU_HOME= (no =$SCRATCH=), apagado no preâmbulo.
+  Não compartilhar modelos entre máquinas.
+- Os modelos são por histórico e por footprint, e cada decomposição tem os seus footprints. Então, antes da
+  primeira execução de cada (decomposição, NGPU), roda uma execução de aquecimento que é descartada
+  (vai para =warmup-<...>.out=). Depois, =STARPU_CALIBRATE= fica sem definir (sem flush de modelo, sd < 0.5%).
+- =STARPU_CUDA_PIPELINE= fica no padrão (2); 0 ou 1 custa 10–28%.
+- Com mais de uma GPU, guardar a saída do =STARPU_BUS_STATS=1= para ver o volume de transferências.
+
+#+BEGIN_SRC bash
+  nix run ./halo#exp-halo-<máquina>                  # projeto principal, sem IO
+  nix run ./halo#exp-halo-io-<máquina>               # projeto de IO
+  nix run ./halo#exp-fletcher-base-halo-<máquina>    # fletcher-base, mesmo tamanho
+  nix run ./halo#trace-halo-<máquina>                # rastro, sem replicações
+#+END_SRC
+
+Rastro:
+- Build com =enableTrace = true= e =STARPU_FXT_TRACE=1=, =STARPU_TRACE_BUFFER_SIZE=4096=,
+  =STARPU_FXT_PREFIX= no =$SCRATCH= e =STARPU_FXT_SUFFIX=prof_file_<nome>= (como o =trace-partition= do =ideal-seg=).
+- O aquecimento roda com =STARPU_FXT_TRACE=0=, para não gerar rastro, e o =STARPU_HOME= é separado do
+  experimento principal (é outro binário).
+- Cada execução tem a sua pasta (o =starvz -1= lê todos os =prof_file_*= de uma pasta como uma execução só).
+  Logo depois da execução, a fase 1 do StarVZ roda na própria máquina e converte o rastro bruto em parquet;
+  o rastro bruto é apagado, a pasta (stdout, =phase1.log=, parquet) é compactada, copiada para
+  =~/experimental-results/trace-halo/$HOSTNAME= e apagada do =$SCRATCH=.
+  Se a fase 1 falhar, o rastro bruto fica no =$SCRATCH= e só o stdout e o log vão para a home.
+- O =starpu_fxt_tool= usado pelo StarVZ é do mesmo StarPU que gerou o rastro (mesmo override do =star-fletcher.nix=).
+
+Disco: os arquivos de volume (IO) do star-fletcher e do fletcher-base são apagados logo depois de cada execução.
+
+Os resultados vão para =$SCRATCH/<experimento>/$HOSTNAME= e são copiados para
+=~/experimental-results/<experimento>/$HOSTNAME=, com os experimentos =halo=, =halo-io= e =fletcher-base-halo=.
+O preâmbulo também guarda =nvidia-smi.txt= e =lscpu.txt=.
+
+Saídas no stdout:
+- star-fletcher: =Msamples/s: <x>=, =Computation Elapsed time is: <x>s=, =Initialization Elapsed time is: <x>s=
+  (Msamples/s conta (volume − 8)³ × passos / tempo de computação)
+- fletcher-base: =MSamples/s <x>=, =Execution time (s) is <x>=, =Total execution time (s) is <x>=
+
+** Geração do projeto
+
+Parâmetros e máquinas. O volume de cada máquina é o maior que cabe numa GPU (ver Tamanho),
+com =Width= = volume − 2 · absorção − 8.
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  source("./libExp.R")
+
+  #no scientific notation
+  options(scipen = 999)
+
+  absorb_size = 8
+  seed = 0
+  time_step = 0.001
+  total_time = 0.3 # 300 steps
+  output_time = 0.03 # 10 frames
+  replications = 3
+
+  halo_machines <- tribble(
+    ~Machine, ~GPUs, ~Volume,
+    "cidia",  2,     528,
+    "saude",  3,     528,
+    "tupi",   1,     672,
+    "grace",  1,     864
+  )
+
+  # grouped by the number of blocks, every shape with BX <= BY <= BZ (x is the contiguous axis)
+  decompositions = c("1x1x4", "1x2x2",                                         # 4
+                     "1x1x8", "1x2x4", "2x2x2",                                # 8
+                     "1x1x12", "1x2x6", "1x3x4", "2x2x3",                      # 12
+                     "1x1x24", "1x2x12", "1x3x8", "1x4x6", "2x2x6", "2x3x4",   # 24
+                     "1x8x8", "2x4x8", "4x4x4",                                # 64
+                     "8x1x1", "1x8x1", "4x2x1")                                # orientation, vs 1x1x8 and 1x2x4
+#+END_SRC
+
+Completa um projeto com os valores fixos. Cada eixo dividido tem que dividir o volume.
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  fixed_values <- function(design, volume) {
+    design <- as_tibble(design)
+    # fac.design has no Blocks column without replications, and NGPU is left out on 1 GPU machines
+    if (!"Blocks" %in% names(design)) design$Blocks <- "1"
+    if (!"NGPU" %in% names(design)) design$NGPU <- 1
+
+    design <- design |>
+      mutate(Decomposition = as.character(Decomposition)) |>
+      separate_wider_delim(Decomposition, "x", names = c("BX", "BY", "BZ")) |>
+      mutate(
+        Blocks = sub("\\.", "", Blocks),
+        Width = volume - 2 * absorb_size - 8,
+        AbsorbSize = absorb_size,
+        TotalTime = format(total_time, scientific = FALSE),
+        TimeStep = format(time_step, scientific = FALSE),
+        OutputTime = format(output_time, scientific = FALSE),
+        ThreadX = 16,
+        ThreadY = 4,
+        ThreadZ = 4
+      )
+
+    stopifnot(all(volume %% as.integer(c(design$BX, design$BY, design$BZ)) == 0))
+    design
+  }
+#+END_SRC
+
+Projeto principal (sem IO) e rastro (o mesmo projeto, sem replicações), um de cada por máquina.
+O =fac.design= precisa de pelo menos 2 níveis por fator, então o =NGPU= só entra nas máquinas com mais de uma GPU.
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  pwalk(halo_machines, function(Machine, GPUs, Volume) {
+    factors <- compact(list(
+      NGPU = if (GPUs > 1) seq_len(GPUs),
+      Decomposition = decompositions,
+      Schedulers = c("dmda", "dmdas")
+    ))
+
+    generate_experiment(factors, replications, seed) |>
+      fixed_values(Volume) |>
+      mutate(WithIO = 0) |>
+      write_csv(glue("./halo/halo-{Machine}.csv"))
+
+    generate_experiment(factors, 1, seed) |>
+      fixed_values(Volume) |>
+      mutate(WithIO = 0) |>
+      write_csv(glue("./halo/trace-{Machine}.csv"))
+  })
+#+END_SRC
+
+Projeto de IO: 1 GPU, dmda, 3 decomposições, com e sem IO.
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  io_factors <- list(
+    WithIO = c(0, 1),
+    Decomposition = c("1x1x8", "2x2x2", "4x4x4")
+  )
+
+  pwalk(halo_machines, function(Machine, GPUs, Volume) {
+    generate_experiment(io_factors, replications, seed) |>
+      fixed_values(Volume) |>
+      mutate(Schedulers = "dmda") |>
+      write_csv(glue("./halo/halo-io-{Machine}.csv"))
+  })
+#+END_SRC
+
+fletcher-base: uma GPU e sem blocos, então só =WithIO= × replicações, em ordem aleatória.
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  set.seed(seed)
+
+  pwalk(halo_machines, function(Machine, GPUs, Volume) {
+    tibble(
+      WithIO = rep(c(0, 1), times = replications),
+      Blocks = rep(seq_len(replications), each = 2),
+      Width = Volume - 2 * absorb_size - 8,
+      AbsorbSize = absorb_size,
+      TotalTime = format(total_time, scientific = FALSE),
+      TimeStep = format(time_step, scientific = FALSE),
+      OutputTime = format(output_time, scientific = FALSE)
+    ) |>
+      slice_sample(prop = 1) |>
+      write_csv(glue("./halo/base-halo-{Machine}.csv"))
+  })
+#+END_SRC
