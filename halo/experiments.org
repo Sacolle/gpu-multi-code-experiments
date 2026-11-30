@@ -31,8 +31,8 @@ Entrada do fletcher-base: =TTI nx ny nz absorb dx dy dz dt tmax dt_output=.
 
 | Máquina | GPUs | Modelo      | Memória | CUDA | arch  | Volume | =Width= |
 |---------+------+-------------+---------+------+-------+--------+---------|
-| cidia   |    2 | RTX 2080 Ti | 11 GiB  | 12.2 | sm_75 |   528³ |     504 |
-| saude   |    3 | GTX 1080 Ti | 11 GiB  | 12.2 | sm_61 |   528³ |     504 |
+| cidia   |    2 | RTX 2080 Ti | 11 GiB  | 12.2 | sm_75 |   480³ |     456 |
+| saude   |    3 | GTX 1080 Ti | 11 GiB  | 12.2 | sm_61 |   480³ |     456 |
 | tupi    |    1 | RTX 4090    | 24 GiB  | 13.0 | sm_89 |   672³ |     648 |
 | grace   |    1 | L40S        | 45 GiB  | 13.0 | sm_89 |   864³ |     840 |
 
@@ -56,14 +56,16 @@ Disponível = (memória − 600 MiB do contexto CUDA) · 0.95:
 
 | Máquina     | Disponível | Volume | Dividido (64 B) | 1×1×1 (72 B)              |
 |-------------+------------+--------+-----------------+---------------------------|
-| cidia/saude | 9.9 GiB    |   528³ | 8.8 GiB         | 9.9 GiB, sem margem       |
+| cidia/saude | 9.9 GiB    |   480³ | 6.6 GiB         | 7.4 GiB                   |
 | tupi        | 22.2 GiB   |   672³ | 18.1 GiB        | 20.3 GiB                  |
 | grace       | 42.2 GiB   |   864³ | 38.4 GiB        | passa do limite do índice |
 
 Os volumes são divisíveis por 2, 3, 4, 6, 8, 12 e 24, então todas as máquinas usam as mesmas decomposições
-e os blocos dividem igualmente entre 2 e 3 GPUs. Os maiores seguintes não servem: 544 (cidia/saude) não
-divide por 3 e sobra só 0.3 GiB; 704 (tupi) e 896 (grace) não dividem por 3, e 896 não cabe.
-O 1×1×1 fica de fora: não cabe com margem na cidia/saude, passa do limite do índice na grace e com mais
+e os blocos dividem igualmente entre 2 e 3 GPUs. O fletcher-base também exige que o volume seja múltiplo de 32
+em x e de 16 em y (=BSIZE_X=, =BSIZE_Y=), então o volume tem que ser múltiplo de 96. Na cidia/saude o 528
+(maior que cabe e divide por 3) não é múltiplo de 32, e o 576 não cabe, então fica 480. Na tupi e na grace,
+672 e 864 são múltiplos de 96. Os maiores seguintes não servem: 704 (tupi) e 896 (grace) não dividem por 3, e 896 não cabe.
+O 1×1×1 fica de fora: passa do limite do índice na grace e com mais
 de uma GPU não tem como ganhar.
 
 O StarPU pode tirar dados da GPU para a RAM quando ela enche, então um volume grande demais pode rodar,
@@ -173,8 +175,8 @@ com =Width= = volume − 2 · absorção − 8.
 
   halo_machines <- tribble(
     ~Machine, ~GPUs, ~Volume,
-    "cidia",  2,     528,
-    "saude",  3,     528,
+    "cidia",  2,     480,
+    "saude",  3,     480,
     "tupi",   1,     672,
     "grace",  1,     864
   )
