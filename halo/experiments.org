@@ -146,6 +146,41 @@ Rastro:
 
 Disco: os arquivos de volume (IO) do star-fletcher e do fletcher-base são apagados logo depois de cada execução.
 
+*** Problema: rastro com transferências maiores que 4 GiB
+
+Na grace (864³), as decomposições de 4 blocos (1×1×4 e 1×2×2) falharam na fase 1 do StarVZ:
+=pj_dump= dá =Error during the parsing of the input file=.
+
+Causa: cada bloco transfere o seu meio inteiro para a GPU de uma vez (864×432×432 × 10 campos × 4 B = 6449725440 B).
+No =paje.trace= o início do link (=PajeStartLink=, evento 24) tem o tamanho truncado em 32 bits
+(2154758144 = 6449725440 − 2³²) e o fim (=PajeEndLink=, evento 19) o tamanho certo. O =pj_dump= não aceita
+um link com valores diferentes no início e no fim. Com o início igual ao fim, o =pj_dump= passa.
+Só essas decomposições têm uma transferência > 4 GiB (com 8 blocos são 3.2 GB).
+
+O erro é do =starpu_fxt_tool= (StarPU 1.4.12), na conversão, e não na gravação do rastro:
+- a gravação (=_STARPU_TRACE_START_DRIVER_COPY=, =src/common/fxt.h=, chamada em =src/datawizard/copy_driver.c=)
+  guarda os parâmetros em 64 bits no FxT, então o =prof_file= está certo;
+- em =src/debug/traces/starpu_fxt.c=, =handle_start_driver_copy= lê =unsigned size = ev->param[2];= (32 bits) e
+  escreve com =%u= (no =fprintf= do evento 24 e no =snprintf= do poti), enquanto =handle_end_driver_copy= usa
+  =unsigned long size= e =%lu=;
+- o mesmo =unsigned size= aparece em =handle_memnode_event_start_3= e =handle_memnode_event_start_4=
+  (eventos de memória com tamanho), que também truncam acima de 4 GiB.
+
+Correção: =starpu-fxt-transfer-size.patch= (nesta pasta) troca esses =unsigned size= por =unsigned long size=
+e os =%u= do tamanho por =%lu=. Aplica no 1.4.12 com =patch -p1=. Plano:
+1. Feito: aplicado só no StarPU do =starvz-cmd= no =flake.nix= (o =starpu_fxt_tool= do StarVZ), com um
+   =patch -p1 <= a mais no =patchPhase= do =starpu-trace=. A gravação já está certa, então o star-fletcher
+   não é recompilado, e o formato do FxT não muda.
+2. Testar: rodar o =starvz -1= com o StarPU corrigido no =prof_file= de =1-dmda-1-2-2-0-1=
+   (cópia em =results/trace-halo-debug/grace2/raw/=) e conferir que os 4 links têm 6449725440 no início e no fim.
+3. PENDENTE (em espera): reportar ao StarPU. Conferido em 2026-12-04: o =master= (=9b91c1c=) e o =starpu-1.4= (=e2c2cd6=) ainda têm o
+   =unsigned size= com =%u= em =handle_start_driver_copy= (e em =handle_memnode_event_start_3/4=), então trocar
+   o StarPU do StarVZ pelo =master= não resolve. O patch aplica no =master= sem mudanças (só deslocamento de linhas).
+
+Os 4 rastros da grace foram recuperados sem o patch: o início de cada link recebe o valor do fim no
+=paje.sorted.trace.gz= e a fase 1 roda de novo (ela pula a conversão quando o =paje.sorted.trace.gz=,
+=data.rec= e =tasks.rec= existem). Script em =~/halo-debug/rescue-traces.sh= no PCAD.
+
 Os resultados vão para =$SCRATCH/<experimento>/$HOSTNAME= e são copiados para
 =~/experimental-results/<experimento>/$HOSTNAME=, com os experimentos =halo=, =halo-io= e =fletcher-base-halo=.
 O preâmbulo também guarda =nvidia-smi.txt= e =lscpu.txt=.
@@ -276,4 +311,331 @@ fletcher-base: uma GPU e sem blocos, então só =WithIO= × replicações, em or
       slice_sample(prop = 1) |>
       write_csv(glue("./halo/base-halo-{Machine}.csv"))
   })
+#+END_SRC
+
+* Análise de dados
+
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent 
+  setwd("~/experiments/gpu-multi-code-experiments")
+
+  source("./libExp.R")
+  options(crayon.enabled = FALSE)
+
+  base_dir = "./halo/results"
+
+  machines <- read_csv("./machines.csv")
+
+#+END_SRC
+
+
+** Experimentos base da Variação da Ordem
+
+Experimento do star-fletcher
+
+
+nix run ./halo#exp-halo-<máquina>                  # projeto principal, sem IO
+nix run ./halo#exp-halo-io-<máquina>               # projeto de IO
+nix run ./halo#exp-fletcher-base-halo-<máquina>    # fletcher-base, mesmo tamanho
+
+nix run ./halo#trace-halo-<máquina>                # rastro, sem replicações
+
+
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent 
+
+    # given an experiment
+    # for every machine, read it's csv, if it doesnt exists, skip, join the big table
+    # then, just use the parse files after a mutate of the FILE field.
+  halo_exp <- machines |>
+    cross_join(tibble(Exp = c("halo", "halo-io"))) |>
+    mutate(
+      mach_name = sub("\\d", "", Machine),
+      exp_file = glue("./halo/{Exp}-{mach_name}.csv"),
+      experiments = map(exp_file, possibly(\(f) read_csv(f), otherwise = NULL))
+    ) |>
+    filter(lengths(experiments) > 0) |>
+    unnest(experiments) |>
+    cross_join(tibble(Modo = c("stdout", "warmup")))
+    
+    sfh_res <- halo_exp |>
+      mutate(FILE = glue("{base_dir}/{Exp}/{Machine}/{Modo}-{NGPU}-{Schedulers}-{BX}-{BY}-{BZ}-{WithIO}-{Blocks}.out")) |>
+      filter(file.exists(FILE)) |>
+      parse_files(FILE, function(lines){
+        msamples <- lines |> str_subset("Msamples/s") |> str_extract("\\d+.\\d+") |> as.numeric()
+        exec_time <- lines |> str_subset("Computation Elapsed time") |> str_extract("\\d+.\\d+") |> as.numeric()
+        tibble(
+          Msamples = msamples,
+          ExecTime = exec_time
+        )
+      }) |>
+      mutate(
+        TotalBlocks = BX * BY * BZ,
+        # named by the split axes: a slab splits one axis, a pencil two and a cube the three
+        DivKind = case_when(
+          BX > 1 & BY > 1 & BZ > 1 ~ "Cube",
+          BX > 1 & BY > 1 ~ "PencilXY",
+          BY > 1 & BZ > 1 ~ "PencilYZ",
+          BZ > 1 & BX > 1 ~ "PencilZX",
+          BX > 1 ~ "SlabX",
+          BY > 1 ~ "SlabY",
+          .default = "SlabZ"
+        ),
+        total_width = Width + 2 * (4 + AbsorbSize),
+        BlockDimX = total_width / BX,
+        BlockDimY = total_width / BY,
+        BlockDimZ = total_width / BZ,
+        Order = BlockDimX * BlockDimY * BlockDimZ
+      ) 
+
+#+END_SRC
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent 
+
+  base_halo_exp <- machines |>
+    mutate(
+      mach_name = sub("\\d", "", Machine),
+      exp_file = glue("./halo/base-halo-{mach_name}.csv"),
+      experiments = map(exp_file, possibly(\(f) read_csv(f), otherwise = NULL))
+    ) |>
+    filter(lengths(experiments) > 0) |>
+    unnest(experiments)
+    
+    fbh_res <- base_halo_exp |>
+      mutate(FILE = glue("{base_dir}/fletcher-base-halo/{Machine}/stdout-{WithIO}-{Blocks}.out")) |>
+      filter(file.exists(FILE)) |>
+      parse_files(FILE, function(lines){
+        msamples <-  lines |> str_subset("MSamples/s") |> str_extract("\\d+.\\d+") |> as.numeric()
+        exec_time <-  lines |> str_subset("Total execution time") |> str_extract("\\d+.\\d+") |> as.numeric()
+        tibble(
+          Msamples = msamples,
+          ExecTime = exec_time
+        )
+      }) |>
+      mutate(total_width = Width + 2 * (4 + AbsorbSize)) 
+
+#+END_SRC
+  
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent 
+  msamples_plot <- function(sft, fbt) {
+    
+    fb_stats <- fbt |>
+      mutate(Machine = sub("\\d+$", "", Machine)) |>
+      filter(WithIO == 0) |>
+      group_by(Machine) |>
+      summarize(
+        rep = n(),
+        FB_Mean   = mean(Msamples),
+        FB_Sd     = sd(Msamples),
+        FB_Error  = (qt(0.975, n() - 1) * FB_Sd) / sqrt(n()),
+        .groups   = "drop"
+      ) |>
+      # fletcher-base runs on 1 GPU, its line is repeated in every NGPU facet of the machine
+      inner_join(distinct(sft, Machine = sub("\\d+$", "", Machine), NGPU), by = "Machine") |>
+      mutate(Machine = paste0(Machine, "(n° gpus: ", NGPU, ")"))
+
+    sf_msamples_plot <- sft |>
+      select(-FILE) |>
+      filter(Exp == "halo", WithIO == 0, Modo == "stdout") |>
+      mutate(
+        Machine = paste0(sub("\\d+$", "", Machine),"(n° gpus: ", NGPU, ")"),
+        DivKind = factor(DivKind, levels = c("SlabX", "SlabY", "SlabZ", "PencilXY", "PencilYZ", "PencilZX", "Cube")),
+        TaskCount = BX * BY * BZ
+      )
+    
+    x_breaks <- sort(unique(sf_msamples_plot$TaskCount))
+
+    ggplot(sf_msamples_plot, aes(x = TaskCount, y = Msamples, color = KindSeg)) +
+      geom_jitter(alpha = 0.8, width = 0.8) +
+      # the name of each segmentation at its mean, shapes of the same kind and task count fall on the same x
+    # geom_text_repel(
+    #   data = sf_msamples_plot |>
+    #     group_by(Machine, DivKind, TaskCount, BX, BY, BZ) |>
+    #     summarize(Msamples = mean(Msamples), .groups = "drop"),
+    #   aes(label = paste0(BX, "x", BY, "x", BZ)),
+    #   size = 3, show.legend = FALSE
+    # ) +
+      #scale_x_log10() +
+      scale_x_continuous(breaks = x_breaks) +
+     geom_rect(
+       data = fb_stats,
+       aes(ymin = FB_Mean - FB_Error, ymax = FB_Mean + FB_Error),
+       xmin = -Inf,
+       xmax = Inf,
+       inherit.aes = FALSE,
+       alpha = 0.4
+     ) +
+     geom_hline(data = fb_stats, aes(yintercept = FB_Mean), linewidth = 0.8) +
+      facet_wrap(~ Machine, scales = "free") +
+      labs(
+    	title = paste0("MSamples vs. Block Order, 1 GPU"),
+    	subtitle = "fletcher-base as the horizontal line",
+    	x = "Block order (points per block)",
+    	y = "Msamples/s",
+    	color = "Segmentation"
+      ) +
+      theme_bw(base_size = 15) +
+      theme(legend.position = "bottom")
+  }
+
+  msamples_plot(sfh_res, fbh_res)
+
+#+END_SRC
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent 
+  msamples_plot(sfh_res |> filter(sub("\\d+$", "", Machine) == "tupi"), fbh_res)
+#+END_SRC
+
+
+
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  time_plot <- function(sft, fbt) {
+
+    # readable label for the output frequency, based on WithIO so it works
+    # whether the runs without IO have OutputTime 0 or 1
+    io_label <- function(df) {
+      df |>
+        mutate(
+          Steps = round(as.numeric(as.character(OutputTime)) / as.numeric(as.character(TimeStep))),
+          IO = if_else(WithIO == 0, "Without IO", paste0("Output every ", Steps, " steps")),
+          IO = fct_relevel(IO, "Without IO", after = Inf)
+        )
+    }
+
+    fb_stats <- fbt |>
+      mutate(Machine = sub("\\d+$", "", Machine)) |>
+      io_label() |>
+      group_by(Machine, IO) |>
+      summarize(ExecTime = mean(ExecTime), .groups = "drop")
+
+    sf_runs <- sft |>
+      mutate(Segmentation = paste0(BX, "x", BY, "x", BZ)) |>
+      # the IO runs (halo-io) and the runs of the main experiment with the same segmentations, 1 GPU and dmda
+      filter(
+        Modo == "stdout", NGPU == 1, Schedulers == "dmda",
+        Segmentation %in% c("1x1x8", "2x2x2", "4x4x4"),
+        (Exp == "halo" & WithIO == 0) | (Exp == "halo-io" & WithIO == 1)
+      ) |>
+      mutate(Machine = sub("\\d+$", "", Machine)) |>
+      io_label()
+
+    ggplot(sf_runs, aes(x = Segmentation, y = ExecTime)) +
+      geom_jitter(width = 0.1, alpha = 0.8) +
+      geom_hline(data = fb_stats, aes(yintercept = ExecTime), linetype = "dashed") +
+      facet_grid(Machine ~ IO, scales = "free_y") +
+      labs(
+        title = "Execution Time vs. Segmentation, 1 GPU, dmda",
+        subtitle = "Rows: machine, columns: output frequency",
+        caption = paste(
+          "Dots: one star-fletcher run each (3 replications per segmentation).",
+          "Dashed line: mean of the 3 fletcher-base runs (1 GPU, no segmentation).",
+          sep = "\n"
+        ),
+        x = "Segmentation (BX x BY x BZ)",
+        y = "Execution Time (s)"
+      ) +
+      theme_bw(base_size=15) +
+      theme(
+        legend.position = "bottom",
+        legend.margin = margin(t = -10, b = -10),
+        axis.text.x = element_text(size = 10)
+      )
+  }
+
+  time_plot(sfh_res, fbh_res)
+    
+#+END_SRC
+
+** Rastros
+
+Onde está o gargalo? Rastros (sem IO, 1 execução cada) da tupi e da grace com 1 GPU, dmda e dmdas, nas
+segmentações do experimento de IO, mais a 1×1×24 da grace (a que cai para ~700 Msamples/s).
+
+O =Iteration= do StarVZ é 0 em todas as tarefas: o cabeçalho do CSV dos estados dos workers no StarVZ não tem a
+coluna =Priority=, que o StarPU 1.4.12 escreve depois do =SubmitOrder=, então as colunas seguintes ficam deslocadas
+de uma e a iteração verdadeira está em =Subiteration=.
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  library(starvz)
+
+  trace_root <- glue("{base_dir}/trace-halo")
+
+  # one row per trace, the name is <NGPU>-<sched>-<BX>-<BY>-<BZ>-<WithIO>-<Blocks>.tar.gz
+  traces <- tibble(File = list.files(trace_root, pattern = "\\.tar\\.gz$", recursive = TRUE, full.names = TRUE)) |>
+    mutate(
+      Dir = str_remove(File, "\\.tar\\.gz$"),
+      Name = basename(Dir),
+      Machine = sub("\\d+$", "", basename(dirname(Dir)))
+    ) |>
+    separate_wider_delim(Name, "-", names = c("NGPU", "Schedulers", "BX", "BY", "BZ", NA, NA)) |>
+    mutate(across(c(NGPU, BX, BY, BZ), as.integer), Segmentation = paste0(BX, "x", BY, "x", BZ))
+
+  # untar only the selected ones
+  selected_traces <- traces |>
+    filter(
+      Machine %in% c("tupi", "grace"), NGPU == 1,
+      Segmentation %in% c("1x1x8", "2x2x2", "4x4x4") | (Machine == "grace" & Segmentation == "1x1x24")
+    ) |>
+    mutate(Ok = map_lgl(File, \(f) dir.exists(str_remove(f, "\\.tar\\.gz$")) || utils::untar(f, exdir = dirname(f)) == 0))
+#+END_SRC
+
+Rastro de uma execução: tarefas por worker (=panel_st=, com o ócio de cada worker) e tarefas por iteração
+(=panel_kiteration=).
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  # StarVZ's CSV header for the worker states has no Priority, but StarPU 1.4.12 writes it after SubmitOrder,
+  # so the columns after it are shifted by one and the real iteration is in Subiteration
+  # (-1 for pack_initial_level, before the first step)
+  read_trace <- function(dir, blocks) {
+    d <- starvz_read(dir, selective = FALSE)
+    d$Application <- d$Application |> mutate(Iteration = pmax(Subiteration, 0L))
+    d$config$st$idleness <- TRUE
+    d
+  }
+
+  trace_plot <- function(dir, blocks, title) {
+    d <- read_trace(dir, blocks)
+    (panel_st(d) + labs(title = title)) /
+      panel_kiteration(d, x_start = 0, sub_ite = FALSE) +
+      plot_layout(heights = c(1, 2), axes = "collect")
+  }
+
+  t <- selected_traces |> filter(Machine == "tupi", Schedulers == "dmda", Segmentation == "2x2x2")
+  trace_plot(t$Dir, t$BX * t$BY * t$BZ, "tupi, 2x2x2, dmda")
+#+END_SRC
+
+Números de cada rastro, em ms: o ócio da GPU, quanto demora até a primeira =wave_propagation= (envio inicial
+do meio), o tempo de kernel por passo do star-fletcher e o do fletcher-base (=Total execution time= / passos,
+sem IO, que fica a menos de 0,01% do tempo só de kernel).
+
+#+BEGIN_SRC R :session *R* :async yes :results output
+  fb_step <- fbh_res |>
+    filter(WithIO == 0) |>
+    mutate(Machine = sub("\\d+$", "", Machine)) |>
+    group_by(Machine) |>
+    summarize(FB_Step = 1000 * mean(ExecTime) / 300)
+
+  trace_stats <- selected_traces |>
+    mutate(Stats = pmap(list(Dir, BX * BY * BZ), \(dir, blocks) {
+      w <- arrow::read_parquet(file.path(dir, "application.parquet")) |> filter(Value == "wave_propagation")
+      span <- max(w$End) - min(w$Start)
+      tibble(
+        FirstWave = min(w$Start),
+        Span = span,
+        GPU_Idle = 100 * (1 - sum(w$Duration) / span),
+        Task = mean(w$Duration),
+        Step = mean(w$Duration) * blocks
+      )
+    })) |>
+    unnest(Stats) |>
+    left_join(fb_step, by = "Machine") |>
+    mutate(Step_vs_FB = Step / FB_Step)
+
+  trace_stats |>
+    select(Machine, Schedulers, Segmentation, FirstWave, Span, GPU_Idle, Task, Step, FB_Step, Step_vs_FB) |>
+    arrange(Machine, Segmentation, Schedulers) |>
+    mutate(across(where(is.numeric), \(x) round(x, 2))) |>
+    print(n = Inf)
 #+END_SRC

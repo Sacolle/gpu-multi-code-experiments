@@ -1,0 +1,47 @@
+--- a/src/debug/traces/starpu_fxt.c	2026-12-01 16:04:11.033564101 -0300
++++ b/src/debug/traces/starpu_fxt.c	2026-12-01 16:04:17.963290227 -0300
+@@ -2424,7 +2424,7 @@
+ {
+ 	unsigned src = ev->param[0];
+ 	unsigned dst = ev->param[1];
+-	unsigned size = ev->param[2];
++	unsigned long size = ev->param[2];
+ 	unsigned comid = ev->param[3];
+ 	enum starpu_is_prefetch prefetch = ev->param[4];
+ 	unsigned long handle = ev->param[5];
+@@ -2448,7 +2448,7 @@
+ #ifdef STARPU_HAVE_POTI
+ 			char paje_value[STARPU_POTI_STR_LEN], paje_key[STARPU_POTI_STR_LEN], src_memnode_container[STARPU_POTI_STR_LEN];
+ 			char program_container[STARPU_POTI_STR_LEN];
+-			snprintf(paje_value, sizeof(paje_value), "%u", size);
++			snprintf(paje_value, sizeof(paje_value), "%lu", size);
+ 			snprintf(paje_key, sizeof(paje_key), "com_%u", comid);
+ 			program_container_alias(program_container, STARPU_POTI_STR_LEN, prefix);
+ 			memmanager_container_alias(src_memnode_container, STARPU_POTI_STR_LEN, prefix, src);
+@@ -2463,7 +2463,7 @@
+ 
+ 			poti_user_StartLink(_starpu_poti_CommLinkStart, time, program_container, link_type, src_memnode_container, paje_value, paje_key, 4, str_handle, name, X_str, Y_str);
+ #else
+-			fprintf(out_paje_file, "24	%.9f	%s	%sp	%u	%smm%u	com_%u	%lx	\"%s\"	%u	%u\n", time, link_type, prefix, size, prefix, src, comid, handle, name, X, Y);
++			fprintf(out_paje_file, "24	%.9f	%s	%sp	%lu	%smm%u	com_%u	%lx	\"%s\"	%u	%u\n", time, link_type, prefix, size, prefix, src, comid, handle, name, X, Y);
+ #endif
+ 		}
+ 
+@@ -2642,7 +2642,7 @@
+ static void handle_memnode_event_start_3(struct fxt_ev_64 *ev, struct starpu_fxt_options *options, const char *eventstr)
+ {
+ 	unsigned memnode = ev->param[0];
+-	unsigned size = ev->param[2];
++	unsigned long size = ev->param[2];
+ 	unsigned long handle = ev->param[3];
+ 
+ 	memnode_event(get_event_time_stamp(ev, options), options->file_prefix, memnode, eventstr, handle, 0, 0, size, memnode, options);
+@@ -2652,7 +2652,7 @@
+ {
+ 	unsigned memnode = ev->param[0];
+ 	//unsigned dest = ev->param[1]; // Not used
+-	unsigned size = ev->param[2];
++	unsigned long size = ev->param[2];
+ 	unsigned long handle = ev->param[3];
+ 	unsigned prefe = ev->param[4];
+ 

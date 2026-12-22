@@ -9,6 +9,7 @@ library(numbers)
 library(purrr)
 library(gtable)
 library(ggh4x)
+library(ggrepel)
 
 # function to make the experiments
 # Use case

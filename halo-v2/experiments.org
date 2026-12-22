@@ -1,0 +1,245 @@
+* Projeto Experimental: star-fletcher com troca de halo
+
+Esse projeto experimental é uma nova versão do experimento do /halo/.
+Ele busca focar melhor na parte de IO e em tamanhos exclusivos dessa aplicação.
+
+** Hipótese
+
+A nossa aplicação é melhor considerando o tempo total de execução, pois o IO
+é muito melhor gerido pelo StarPU, fazendo um overlap de operações.
+Em questão de Msamples/s, não perdemos tanta velocidade quanto comparada a versão base.
+
+Para os tamanhos maiores, não observaremos uma degradação na execução, independente da
+máquina escolhida.
+
+
+** Versões
+
+| Versão             | Entrada do flake                            |
+|--------------------+---------------------------------------------|
+| star-fletcher      | =github:Sacolle/star-fletcher?ref=halo=     |
+| fletcher-base      | =github:Sacolle/fletcher-base?dir=original= |
+| fletcher-multi-gpu | =github:pedrorigon/fletcher_petrobras=      |
+
+
+Entrada do star-fletcher (14 argumentos):
+=TTI nx ny nz absorb dx dy dz dt tmax blocks_x blocks_y blocks_z dt_output=.
+
+ Também temos os parâmetros de ambiente para o bloco em CUDA.
+
+Entrada do fletcher-base:
+=TTI nx ny nz absorb dx dy dz dt tmax dt_output=.
+
+Mudanças precisam ser feitas no /fletcher-multi-gpu/, pois ele tem um número de GPUs fixas e
+seria interessante que esse número fosse dinâmico.
+TODO: preciso de um artigo que usa esse código.
+
+** Máquinas
+
+| Máquina | GPUs | Modelo      | Memória | CUDA | arch  | Volume | =Width= |
+|---------+------+-------------+---------+------+-------+--------+---------|
+| cidia   |    2 | RTX 2080 Ti | 11 GiB  | 12.2 | sm_75 |   480³ |     456 |
+| saude   |    2 | GTX 1080 Ti | 11 GiB  | 12.2 | sm_61 |   480³ |     456 |
+| tupi    |    1 | RTX 4090    | 24 GiB  | 13.0 | sm_89 |   672³ |     648 |
+| grace   |    1 | L40S        | 45 GiB  | 13.0 | sm_89 |   864³ |     840 |
+
+Cidia e saúde usam o CUDA 12.2 do =nixpkgs24=.
+As demais usam o CUDA 13.0
+
+Idealmente depois de submeter esse experimento no PCAD, eu gostaria de submeter ele no grid5000, que eu tenho acesso.
+Eu primeiro preciso ler a wiki e entender o funcionamento da plataforma.
+
+** Tamanho
+
+No experimento orginal do Halo, usou-se os seguintes tamanhos para o meio.
+Eles foram escolhidos porque cabem totalmente na GPU.
+
+| Máquina     | Disponível | Volume | Dividido (64 B) | 1×1×1 (72 B)              |
+|-------------+------------+--------+-----------------+---------------------------|
+| cidia/saude | 9.9 GiB    |   480³ | 6.6 GiB         | 7.4 GiB                   |
+| tupi        | 22.2 GiB   |   672³ | 18.1 GiB        | 20.3 GiB                  |
+| grace       | 42.2 GiB   |   864³ | 38.4 GiB        | passa do limite do índice |
+
+O diferencial da nossa versão é o meio final pode ser segmentado em partes menores.
+Isso não serve para comparar com a versão base, mas é importante para analisar as características da nossa versão.
+
+Tamanho aumentado vai ser fixo para todas, que dai podemos observar o comportamento das diferentes GPUs sobre o mesmo problema.
+Acho q um tamanho de 1000^3 seria interessante. Importante que a segmentação individual deve caber no meio.
+
+#+BEGIN_SRC R :session *R* :async yes
+  library(numbers)
+  #divisors(1000)
+  big_width = 1200
+  volumes = c(480, 672, 864)
+  bigger = Map(\(x)  (8 * x^3) ^ (1/3), volumes)
+#+END_SRC
+
+#+RESULTS:
+| 960 | 1344 | 1728 |
+
+TODO: decidir quais os tamanhos maiores.
+ - Importante lembrar que a parte deve caber na GPU
+ - E que a parte deve ser indexável em 32bits
+#+BEGIN_SRC R :session *R* :async yes
+  byte = 8
+  (2^32 / byte)^(1/3) |> floor()
+#+END_SRC
+
+#+RESULTS:
+: 812
+   ^
+Tamanho máximo que um bloco individual pode ter dada a indexação em 32bits.
+
+além disso, o bloco não pode ser muito grande para evitar contínuas remoções de dados da GPU
+para que os outros cubos caibam dentro
+
+** Parâmetros Fixos
+
+A borda de absorção continua com 8 pontos.
+Fazemos a execução com 600 iterações,
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  iteration_count = 600
+  absorb_size = 8
+  seed = 0
+  time_step = 0.001
+  replications = 10 # usar shapiro-wilk para testar a normalidade 
+#+END_SRC
+
+** Fatores
+
+Todas as execuções contarão com IO.
+Quanto IO cada execução vai fazer depende.
+
+- IO a cada 5, 10, 20 passos.
+- Decomposição (=BX=, =BY=, =BZ=)
+- Escalonador (dmda, dmdar)
+- STARPU_CUDA_PIPELINE (2 ou 4)
+  -> como é um fator de compilação, serão lançados dois experimentos,
+     cada um com um dos números.
+
+Mais ou menos 1min por execução -> se o job for de 24h, temos
+
+#+BEGIN_SRC R :session *R* :async yes
+  exp_time = 1
+  day = 24 * 60
+  print(glue("Total exps: {day/exp_time}"))
+  current_factors = 3 * 2 * 10
+  print(glue("Remanins {(day / exp_time) / current_factors} factors"))
+#+END_SRC
+
+#+RESULTS:
+: Remanins 24 factors
+
+
+** Execução
+
+As execuções serão por máquina, pois cada uma terá um tamanho de meio diferente.
+As duas máquinas com mais de uma GPU terão uma execução com 1 GPU e com 2 GPUs
+para fazer a medida relativa com o baseline.
+
+Modelos de desempenho:
+- Cada máquina tem o seu =STARPU_HOME= (no =$SCRATCH=), apagado no preâmbulo.
+  Não compartilhar modelos entre máquinas.
+
+#+BEGIN_SRC bash
+  nix run ./halo-v2#exp-halo-v2-<máquina>-<n>gpu-pipe<2|4>     # projeto principal
+  nix run ./halo-v2#exp-fletcher-base-halo-v2-<máquina>        # fletcher-base correspondente
+  nix run ./halo-v2#trace-halo-v2-<máquina>-<n>gpu-pipe<2|4>   # rastro, sem replicações
+#+END_SRC
+
+TODO: tempo total. Com 10 replicações, a saude (~60 h com 1 GPU) e a grace (~48 h) passam de 24 h; a grace deve ficar mais rápida com o IO direto (O_DIRECT).
+
+** Geração do projeto
+
+Os .csv têm só o projeto, que é o mesmo para todas as máquinas. O volume e o número de GPUs de cada
+máquina ficam em =machines= no =flake.nix=, que gera um pacote por máquina e número de GPUs.
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  source("./libExp.R")
+
+  #no scientific notation
+  options(scipen = 999)
+
+  exp_name = "halo-v2"
+
+  decompositions = c(
+    #  4
+    "1x4x1",
+    #  8
+    "1x8x1", # slab
+    "1x4x2", # pencil
+    "2x4x1", 
+    "2x2x2", # cube
+    #  16
+    "1x16x1", # último slab
+    "1x8x2",
+    "1x4x4",
+    "4x4x1",
+    "4x1x4",
+    "2x4x2",
+    "4x2x2",
+    # 32
+    "1x8x4",
+    "4x8x1",
+    "2x4x4",
+    "2x8x2",
+    # 48
+    "1x12x4",
+    "1x8x6",
+    "2x8x3",
+    "2x6x4"
+   )
+
+  length(decompositions)
+#+END_SRC
+
+Completa o projeto com os valores fixos. Cada eixo dividido tem que dividir o volume (o =flake.nix= confere).
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent
+  sf_factors <- list(
+    BlockSeg = decompositions,
+    OutputTime = c(5, 10, 25) * time_step,
+    Schedulers = c("dmda", "dmdar")
+  )
+
+  sf_ex <- generate_experiment(sf_factors, replications, seed) |>
+    as_tibble() |>
+    separate_wider_delim(BlockSeg, "x", names = c("BX", "BY", "BZ")) |>
+    mutate(
+      AbsorbSize = absorb_size,
+      TotalTime = format(time_step * iteration_count, scientific = FALSE),
+      TimeStep = format(time_step, scientific = FALSE),
+      Blocks = str_sub(Blocks, 2, 3)
+    )
+
+  sf_ex |> write_csv(glue("./{exp_name}/sf.csv"))
+  # the same design without replications
+  sf_ex |> filter(Blocks == "1") |> write_csv(glue("./{exp_name}/sf-trace.csv"))
+  # fletcher-base has no decomposition nor scheduler
+  sf_ex |> select(-c(Schedulers, BX, BY, BZ)) |> distinct() |> write_csv(glue("./{exp_name}/fb.csv"))
+#+END_SRC
+
+
+
+* Análise de dados
+
+
+#+BEGIN_SRC R :session *R* :async yes :results output silent 
+  setwd("~/experiments/gpu-multi-code-experiments")
+
+  source("./libExp.R")
+  options(crayon.enabled = FALSE)
+
+  base_dir = "./halo-v2/results"
+
+  machines <- read_csv("./machines.csv")
+
+#+END_SRC
+
+
+** Experimentos base da Variação da Ordem
+
+Experimento do star-fletcher
+
+

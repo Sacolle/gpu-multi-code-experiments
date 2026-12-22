@@ -25,6 +25,7 @@
                 janitor
                 patchwork
                 ggh4x
+                ggrepel
             ] ++ extra;
         };
         StarPU = starpu.packages.${system}.default.override {

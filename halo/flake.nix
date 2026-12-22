@@ -83,15 +83,20 @@
         } // cuda-options m);
 
         # the starpu_fxt_tool used by starvz has to be from the StarPU that made the trace,
-        # so it is the same override that star-fletcher.nix does with enableTrace
+        # so it is the same override that star-fletcher.nix does with enableTrace.
+        # starpu_fxt_tool writes the size of a transfer bigger than 4 GiB truncated to 32 bits in the start of
+        # its link, and pj_dump refuses it (see experiments.org). Only the conversion is wrong, the FxT file is
+        # right, so the patch is only in the StarPU of starvz and the star-fletcher does not change
         starvz-cmd = m:
           let
-            starpu-trace = (my-starpu m).override ({
+            starpu-trace = ((my-starpu m).override ({
                 enableTrace = true;
                 enableCUDA = true;
                 compileAsRelease = true;
                 maxBuffers = 44;
-            } // cuda-options m);
+            } // cuda-options m)).overrideAttrs (old: {
+                patchPhase = "patch -p1 < ${./starpu-fxt-transfer-size.patch}\n" + old.patchPhase;
+            });
           in
           "${starvz.packages.${system}.starvzTools.override { StarPU = starpu-trace; }}/bin/starvz";
 
