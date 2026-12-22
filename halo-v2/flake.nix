@@ -85,15 +85,20 @@
         });
 
         # GPU only: the build has no CPU kernel, so the CPU workers only dump the volume.
-        # star-fletcher.nix builds its StarPU with maxBuffers = 44 (interior block of a cube: 8 + 2 * 18)
-        mk-star-fletcher = m: trace: star-fletcher-halo.packages.${system}.default.override ({
+        # star-fletcher.nix builds its StarPU with maxBuffers = 44 (interior block of a cube: 8 + 2 * 18).
+        # The volumes do not fit in the scratch of some machines (864³ with an output every 5 steps is ~310 GB),
+        # so both programs are patched to write every block back at the start of the file: the cost of writing
+        # stays, but the disk only holds a block per CPU worker (star-fletcher) or one 64 MiB buffer (fletcher-base)
+        mk-star-fletcher = m: trace: (star-fletcher-halo.packages.${system}.default.override ({
             StarPU = my-starpu m;
             enableCUDA = true;
             enableTrace = trace;
             disableCPUKernel = true;
             compileAsRelease = true;
             cuda_arch = m.arch;
-        } // cuda-options m);
+        } // cuda-options m)).overrideAttrs (old: {
+            patches = (old.patches or []) ++ [ ./star-fletcher-io-rewind.patch ];
+        });
 
         # the starpu_fxt_tool used by starvz has to be from the StarPU that made the trace,
         # so it is the same override that star-fletcher.nix does with enableTrace.
@@ -256,9 +261,12 @@
 
         exp-fletcher-base-halo-v2 = m: csv:
           let
-            my-fletcher-base = fletcher-base.packages.${system}.default.override {
+            # patched like the star-fletcher, see mk-star-fletcher
+            my-fletcher-base = (fletcher-base.packages.${system}.default.override {
                 cuda-arquitecture = m.arch;
-            };
+            }).overrideAttrs (old: {
+                patches = (old.patches or []) ++ [ ./fletcher-base-io-rewind.patch ];
+            });
             program = "${my-fletcher-base}/bin/fletcher-base";
             experiment-name = "fletcher-base-halo-v2";
             scratch-folder = mk-scratch-folder experiment-name;

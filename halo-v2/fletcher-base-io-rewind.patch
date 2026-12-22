@@ -1,0 +1,34 @@
+--- a/utils.c
++++ b/utils.c
+@@ -101,7 +101,8 @@
+         // bufferSize is a multiple of the alignment
+         if(p->bufferFill == p->bufferSize){
+             pwrite_all(p, p->buffer, p->bufferSize, p->offset);
+-            p->offset += p->bufferSize;
++            // halo-v2 experiment: every write goes back to the start of the file, see EndSliceFrame
++            p->offset = 0;
+             p->bufferFill = 0;
+         }
+     }
+@@ -118,7 +119,9 @@
+         return;
+     }
+     pwrite_all(p, p->buffer, aligned, p->offset);
+-    p->offset += aligned;
++    // halo-v2 experiment: every write goes back to the start of the file, so the file never grows past
++    // the buffer (at most MAX_DIRECT_IO_WRITE) and the volume is not kept, only the cost of writing it
++    p->offset = 0;
+     p->bufferFill -= aligned;
+     memmove(p->buffer, (char*) p->buffer + aligned, p->bufferFill);
+ }
+@@ -338,7 +341,9 @@
+     memset((char*) p->buffer + p->bufferFill, 0, padded - p->bufferFill);
+     pwrite_all(p, p->buffer, padded, p->offset);
+   }
+-  if (ftruncate(p->fdBinary, p->bytes) != 0)
++  // halo-v2 experiment: the file only holds the last write, truncating to all the bytes appended would
++  // make it a sparse file the size of every frame
++  if (ftruncate(p->fdBinary, p->bufferFill) != 0)
+     io_fail("truncate", p, errno);
+   if (fsync(p->fdBinary) != 0)
+     io_fail("sync", p, errno);

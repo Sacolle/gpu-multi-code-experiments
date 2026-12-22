@@ -1,0 +1,14 @@
+--- a/src/io.c
++++ b/src/io.c
+@@ -235,7 +235,10 @@
+         .offset = worker_file->offset,
+         .bytes = bytes
+     }));
+-    worker_file->offset += padded_bytes;
++    // halo-v2 experiment: every write goes back to the start of the file, so a worker's file never grows past
++    // its largest block and the disk holds at most a block per CPU worker. The volume can not be rebuilt
++    // (every entry of the index is at offset 0), only the cost of writing it is kept
++    worker_file->offset = 0;
+ }
+ 
+ // fsyncs all files being written

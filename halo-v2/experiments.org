@@ -36,12 +36,18 @@ TODO: preciso de um artigo que usa esse código.
 
 ** Máquinas
 
-| Máquina | GPUs | Modelo      | Memória | CUDA | arch  | Volume | =Width= |
-|---------+------+-------------+---------+------+-------+--------+---------|
-| cidia   |    2 | RTX 2080 Ti | 11 GiB  | 12.2 | sm_75 |   480³ |     456 |
-| saude   |    2 | GTX 1080 Ti | 11 GiB  | 12.2 | sm_61 |   480³ |     456 |
-| tupi    |    1 | RTX 4090    | 24 GiB  | 13.0 | sm_89 |   672³ |     648 |
-| grace   |    1 | L40S        | 45 GiB  | 13.0 | sm_89 |   864³ |     840 |
+| Máquina | GPUs | Modelo      | Memória | CUDA | arch  | Volume | =Width= | Disk Type | Disk Speed    |
+|---------+------+-------------+---------+------+-------+--------+---------+-----------+---------------|
+| cidia   |    2 | RTX 2080 Ti | 11 GiB  | 12.2 | sm_75 | 480³   |     456 | HDD       | ~180 MB/s     |
+| tupi    |    1 | RTX 4090    | 24 GiB  | 13.0 | sm_89 | 672³   |     648 | NVMe      | 4.8–6.8 GB/s  |
+| grace   |    1 | L40S        | 45 GiB  | 13.0 | sm_89 | 864³   |     840 | NVMe      | ~1.0 GB/s     |
+
+Velocidade de escrita do =$SCRATCH= com O_DIRECT, que é como os dois programas escrevem:
+- tupi (tupi4) e grace (grace2): fio do pdp (=pdp/results/fio-disk-perf=), =psync=, =direct=, blocos de 1 MiB;
+  na tupi 4.8 GB/s com 1 job e 6.8 GB/s com 8 ou 32, na grace ~1 GB/s com qualquer número de jobs.
+  Na grace o =$SCRATCH= fica na partição do sistema (=/dev/nvme0n1p2=, 878 GB, ~170–250 GB livres).
+- cidia: sem fio, estimado pelo fletcher-base dos resultados parciais (só a parte de IO, sem o cálculo):
+  ~180 MB/s, típico de HDD (a cidia tem um HDD de 7.3T e um SSD de 1.7T). Falta confirmar o disco do =$SCRATCH=.
 
 Cidia e saúde usam o CUDA 12.2 do =nixpkgs24=.
 As demais usam o CUDA 13.0
@@ -103,7 +109,7 @@ Fazemos a execução com 600 iterações,
   absorb_size = 8
   seed = 0
   time_step = 0.001
-  replications = 10 # usar shapiro-wilk para testar a normalidade 
+  replications = 3 
 #+END_SRC
 
 ** Fatores
@@ -148,7 +154,19 @@ Modelos de desempenho:
   nix run ./halo-v2#trace-halo-v2-<máquina>-<n>gpu-pipe<2|4>   # rastro, sem replicações
 #+END_SRC
 
-TODO: tempo total. Com 10 replicações, a saude (~60 h com 1 GPU) e a grace (~48 h) passam de 24 h; a grace deve ficar mais rápida com o IO direto (O_DIRECT).
+
+*** Escrita no início do arquivo
+
+Os volumes não cabem no disco de algumas máquinas, então os dois programas são modificados
+(=star-fletcher-io-rewind.patch= e =fletcher-base-io-rewind.patch=) para escrever sempre no início do arquivo:
+o custo da escrita continua, mas o disco guarda no máximo um bloco por trabalhador de CPU (star-fletcher)
+ou um buffer de 64 MiB (fletcher-base).
+
+Cuidado com os tempos: na máquina do otho a reescrita sai quase de graça, pois a home é uma imagem montada
+num dispositivo loop e o cache de páginas do host absorve as escritas repetidas no mesmo lugar
+(o fletcher-base chegou a ~3800 Msamples/s, praticamente a 4070 sem IO). No PCAD o O_DIRECT vai direto
+ao dispositivo, então o custo deve se manter, mas isso não foi confirmado: comparar as primeiras
+execuções no PCAD com os resultados parciais (=results/partial-results=).
 
 ** Geração do projeto
 
@@ -164,8 +182,6 @@ máquina ficam em =machines= no =flake.nix=, que gera um pacote por máquina e n
   exp_name = "halo-v2"
 
   decompositions = c(
-    #  4
-    "1x4x1",
     #  8
     "1x8x1", # slab
     "1x4x2", # pencil
