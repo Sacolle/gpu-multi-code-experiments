@@ -171,6 +171,91 @@ the same multi-track EasyChair installation as the main conference.
   Computing
 - AHPC³ :: Accelerated HPC in the Cloud-Edge Continuum
 
+* PDP 2027 Reviews                                                 :noexport:
+Verbatim from the EasyChair notification e-mail (2026-12-21, paper 53, rejected), saved in =emails/=.
+** Notification
+#+begin_example
+Dear Lucas Mello Schnorr,
+
+We regret to inform you that your paper:
+
+"Task-Based Fletcher Forward Modeling for RTM: Removing Global Barriers and Overlapping I/O on CPUs" (ID: 53)
+
+submitted to the PDP 2027 - Main track, of the 35th Euromicro International Conference on Parallel, Distributed, and Network-Based Processing (PDP 2027), has not been accepted.
+
+While the paper was considered to be of solid quality, this year IEEE enforced a particularly stringent acceptance rate, significantly stricter than in previous editions. Consequently, even good-quality submissions, including yours, could not be accommodated.
+
+Please find the reviewers reports attached. We hope that their feedback will assist you in further strengthening the manuscript for future submissions.
+
+Best regards,
+
+PDP 2027 Program Chairs
+#+end_example
+** Review 1: -2 (reject)
+#+begin_example
+SUBMISSION: 53
+TITLE: Task-Based Fletcher Forward Modeling for RTM: Removing Global Barriers and Overlapping I/O on CPUs
+
+----------- Overall evaluation -----------
+SCORE: -2 (reject)
+----- TEXT:
+This paper compares a task-based implementation of a seismic modelling code in StarPU with a conventional loop-based implementation in OpenMP. 
+
+Although the paper presents performance results across a range of CPU machines, it largely just presents and describes the results and offers little insight into the causes of performance differences. There are also too many experimental details which are missing, and it sometimes unlkear whether fair comparisons are being made. 
+
+The motivation for using StarPU is unclear: overlapping compute with I/O could be implemented in OpenMP using dependent tasks, among a number of other possibilities. 
+
+There are missing details of the OpenMP implementation: how many of the 3 dimensions of the loop nest are parallelised - just the outer one? Do either the static or dynamic schedules specify a chunk size? Is there any attempt to mitigate NUMA effects by parallelising data initialisation? 
+
+There are no details of the storage systems used for the I/O, nor of the cache architecture for the CPUs. There is also no information about the relative cost of the computation and the I/O on any of the systems, so it is impossible to assess the potential gains from overlapping. 
+
+It is unclear how many threads/cores are used for the experiment in Fig 3. 
+
+The results shown in Fig. 3 as described without any comment, but they are surprising! If the computation loop is well load balanced, why does using a dynamic schedule and unbound thread benefit homogeneous CPUs? Since this test is without I/O, why is the task version be faster than the base version? It is because of the blocking, which improves cache utilisation? If so, then it is an unfair comparison. 
+
+Why are there only 3 machines in Fig 5? The text mentions M1 in the description of these results but it is absent from the figure. 
+
+In Figure 6, the results for the base version are with bound threads, which according to previous experiments is not the best option for most of the machines. The text says this "scales more regularly" without any further explanation.
+#+end_example
+** Review 2: 1 (weak accept)
+#+begin_example
+SUBMISSION: 53
+TITLE: Task-Based Fletcher Forward Modeling for RTM: Removing Global Barriers and Overlapping I/O on CPUs
+
+----------- Overall evaluation -----------
+SCORE: 1 (weak accept)
+----- TEXT:
++. This paper is generally well-written and includes all the crucial sections of a technical paper.
++. The idea is interesting and timely.
+
+- In Section 1, please improve motivation and make the list of contributions concise.
+- The absence of a critical analysis of related work makes it difficult to understand its novelty in comparison to the state of the art. Therefore, it would be beneficial to include a comparison table in Section 2.  
+-It is important to add discussion on how the baselines have been chosen for comparison and what about the complexity of the proposed approach as compared to the baselines?
+- The authors should include future directions to inform readers about potential extensions.
+#+end_example
+** Review 3: 0 (borderline paper)
+#+begin_example
+SUBMISSION: 53
+TITLE: Task-Based Fletcher Forward Modeling for RTM: Removing Global Barriers and Overlapping I/O on CPUs
+
+----------- Overall evaluation -----------
+SCORE: 0 (borderline paper)
+----- TEXT:
+Summary: The paper presents a task-based implementation of Fletcher's forward propagation using StarPU, removing global synchronization barriers and overlapping computation with I/O. The approach is evaluated across six CPU platforms.
+
+Main points
+
+A comparison against an OpenMP implementation with asynchronous I/O would strengthen the evaluation, particularly considering the related work in Section II. Without this comparison, it is difficult to isolate the benefits of the proposed task-based design from those of asynchronous I/O itself.
+
+The performance gains are highly dependent on block size (Fig. 3). A deeper analysis of cache locality and runtime overhead would likely help explain this behavior. Additionally, the performance degradation on M4 with frequent I/O is not sufficiently investigated. Since both the architecture and problem size differ, their individual effects remain unclear.
+
+The authors should clarify whether both implementations provide equivalent I/O completion guarantees, particularly given the use of memory-mapped writes.
+
+Minor points
+
+Both implementations should use the same compiler version.
+#+end_example
+
 * *The Paper*                                                       :ignore:
 ** Frontpage                                                        :ignore:
 
